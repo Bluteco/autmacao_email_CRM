@@ -1,0 +1,252 @@
+{
+  "name": "ML Perguntas - Orquestrador Multi-Conta",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ml-notificacoes",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook_ml",
+      "name": "Webhook ML",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [-1880, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const evt = $input.first().json;\nconst resource = evt.body?.resource || '';\nif (!resource.startsWith('/questions/')) return [];\nreturn [{ json: { resource, user_id: evt.body?.user_id || null, topic: evt.body?.topic || null, raw: evt.body || evt } }];"
+      },
+      "id": "filtro_questions",
+      "name": "Filtra /questions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1660, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT conta, ml_user_id, ml_client_id, ml_client_secret, ml_seller_id, access_token, refresh_token\nFROM ml_contas\nWHERE ativo = TRUE\n  AND (ml_user_id::text = {{$json.user_id ? String($json.user_id) : 'NULL'}} OR {{$json.user_id ? 'FALSE' : 'TRUE'}})\nORDER BY atualizado_em DESC\nLIMIT 1;"
+      },
+      "id": "carrega_conta",
+      "name": "Carrega Conta",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-1440, 300],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.mercadolibre.com/oauth/token",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/x-www-form-urlencoded" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "grant_type", "value": "refresh_token" },
+            { "name": "client_id", "value": "={{$json.ml_client_id}}" },
+            { "name": "client_secret", "value": "={{$json.ml_client_secret}}" },
+            { "name": "refresh_token", "value": "={{$json.refresh_token}}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "renova_token",
+      "name": "Renova Token ML",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-1220, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE ml_contas\nSET access_token = '{{ $json.access_token }}',\n    refresh_token = '{{ $json.refresh_token }}',\n    atualizado_em = NOW()\nWHERE conta = '{{ $(\"Carrega Conta\").first().json.conta }}';"
+      },
+      "id": "salva_token",
+      "name": "Salva Token",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-1000, 300],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://api.mercadolibre.com' + $('Filtra /questions').first().json.resource }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $('Renova Token ML').first().json.access_token }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "busca_pergunta",
+      "name": "Busca Pergunta",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-780, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO ml_perguntas (id_pergunta, conta, item_id, seller_id, texto_pergunta, status, criado_em, atualizado_em)\nVALUES ({{ $json.id }}, '{{ $('Carrega Conta').first().json.conta }}', '{{ $json.item_id }}', {{ $json.seller_id }}, '{{ String($json.text || '').replace(/'/g, \"''\") }}', 'received', NOW(), NOW())\nON CONFLICT (id_pergunta) DO NOTHING\nRETURNING id_pergunta;"
+      },
+      "id": "idempotencia",
+      "name": "Idempotência",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [-560, 300],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ins = $input.first().json;\nif (!ins.id_pergunta) return [];\nconst q = $('Busca Pergunta').first().json;\nconst conta = $('Carrega Conta').first().json;\nif (!q.id || Number(q.seller_id) !== Number(conta.ml_seller_id)) return [];\nreturn [{ json: { ...q, conta: conta.conta } }];"
+      },
+      "id": "valida_nova",
+      "name": "Valida Pergunta Nova",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-340, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "leftValue": "={{ Number($now.setZone('America/Sao_Paulo').toFormat('HH')) }}",
+              "operator": { "type": "number", "operation": "gte" },
+              "rightValue": 8
+            },
+            {
+              "leftValue": "={{ Number($now.setZone('America/Sao_Paulo').toFormat('HH')) }}",
+              "operator": { "type": "number", "operation": "lt" },
+              "rightValue": 18
+            },
+            {
+              "leftValue": "={{ $now.setZone('America/Sao_Paulo').weekday }}",
+              "operator": { "type": "number", "operation": "lte" },
+              "rightValue": 5
+            }
+          ]
+        }
+      },
+      "id": "horario_comercial",
+      "name": "Horário Comercial?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-120, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.mercadolibre.com/answers",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $('Renova Token ML').first().json.access_token }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"question_id\": {{ Number($json.id) }},\n  \"text\": {{ JSON.stringify(\"Olá! Recebemos sua pergunta e agradecemos pelo contato. Nosso horário é de segunda a sexta das 08h às 18h (America/Sao_Paulo). Retornaremos no próximo horário útil.\") }}\n}"
+      },
+      "id": "auto_fora_horario",
+      "name": "Auto Resposta Fora do Horário",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [120, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE ml_perguntas\nSET status = 'answered', resposta_final = 'auto_fora_horario', atualizado_em = NOW()\nWHERE id_pergunta = {{ $('Valida Pergunta Nova').first().json.id }};"
+      },
+      "id": "status_fora_horario",
+      "name": "Status Answered (Fora Horário)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [340, 420],
+      "credentials": {
+        "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "Postgres" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/responses",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4.1-mini\",\n  \"input\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Você responde perguntas de clientes da FK Parts no Mercado Livre. Seja cordial, objetivo e não invente dados. Se faltar informação, peça dados objetivos (veículo/ano/motor/chassi).\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify('Pergunta: ' + $json.text) }}\n    }\n  ]\n}"
+      },
+      "id": "gera_rascunho",
+      "name": "Gerar Rascunho IA",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [120, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE ml_perguntas\nSET status = 'drafted',\n    rascunho = '{{ String($json.output_text || '').replace(/'/g, \"''\") }}',\n    atualizado_em = NOW()\nWHERE id_pergunta = {{ $('Valida Pergunta Nova').first().json.id }};"
+      },
+      "id": "salva_rascunho",
+      "name": "Salvar Rascunho",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [340, 220],
+      "credentials": {
+        "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "Postgres" }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook ML": { "main": [[{ "node": "Filtra /questions", "type": "main", "index": 0 }]] },
+    "Filtra /questions": { "main": [[{ "node": "Carrega Conta", "type": "main", "index": 0 }]] },
+    "Carrega Conta": { "main": [[{ "node": "Renova Token ML", "type": "main", "index": 0 }]] },
+    "Renova Token ML": { "main": [[{ "node": "Salva Token", "type": "main", "index": 0 }]] },
+    "Salva Token": { "main": [[{ "node": "Busca Pergunta", "type": "main", "index": 0 }]] },
+    "Busca Pergunta": { "main": [[{ "node": "Idempotência", "type": "main", "index": 0 }]] },
+    "Idempotência": { "main": [[{ "node": "Valida Pergunta Nova", "type": "main", "index": 0 }]] },
+    "Valida Pergunta Nova": { "main": [[{ "node": "Horário Comercial?", "type": "main", "index": 0 }]] },
+    "Horário Comercial?": {
+      "main": [
+        [{ "node": "Gerar Rascunho IA", "type": "main", "index": 0 }],
+        [{ "node": "Auto Resposta Fora do Horário", "type": "main", "index": 0 }]
+      ]
+    },
+    "Auto Resposta Fora do Horário": { "main": [[{ "node": "Status Answered (Fora Horário)", "type": "main", "index": 0 }]] },
+    "Gerar Rascunho IA": { "main": [[{ "node": "Salvar Rascunho", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "versionId": "restructured-v1"
+}
